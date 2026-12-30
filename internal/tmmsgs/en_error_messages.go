@@ -113,4 +113,5 @@ var (
 	MsgTransactionReceiptMissingBlockHash      = ffe("FF21096", "Transaction receipt missing block hash")
 	MsgTransactionReceiptBlockHashMismatch     = ffe("FF21097", "Transaction receipt block hash mismatch. Expected %s, got %s")
 	MsgDuplicateListenerName                   = ffe("FF21098", "Duplicate listener name '%s' used by listener '%s'", http.StatusConflict)
+	MsgTransactionCompletedCannotUpdate        = ffe("FF21099", "Transaction '%s' cannot be updated as it has already completed with status '%s'", http.StatusConflict)
 )
