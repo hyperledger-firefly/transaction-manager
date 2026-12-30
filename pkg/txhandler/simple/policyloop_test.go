@@ -1003,6 +1003,135 @@ func TestUpdateTransactionInflightSync(t *testing.T) {
 	mp.AssertExpectations(t)
 }
 
+func newTestUpdateNotInflight(t *testing.T, status apitypes.TxStatus, policyInfo *fftypes.JSONAny) (*simpleTransactionHandler, *apitypes.ManagedTX, *policyEngineAPIRequest) {
+	f, tk, _, conf := newTestTransactionHandlerFactory(t)
+	conf.Set(FixedGasPrice, `12345`)
+	conf.Set(ResubmitInterval, "1h")
+
+	th, err := f.NewTransactionHandler(context.Background(), conf)
+	assert.NoError(t, err)
+
+	sth := th.(*simpleTransactionHandler)
+	sth.ctx = context.Background()
+	sth.Init(sth.ctx, tk)
+	eh := &fftm.ManagedTransactionEventHandler{
+		Ctx:       context.Background(),
+		TxHandler: sth,
+	}
+	mc := &confirmationsmocks.Manager{}
+	mc.On("Notify", mock.Anything).Return(nil).Maybe()
+	eh.ConfirmationManager = mc
+	sth.toolkit.EventHandler = eh
+
+	// Submitted long enough ago that it is due to be resubmitted
+	submitted := fftypes.FFTime(time.Now().Add(-24 * time.Hour))
+	tx := &apitypes.ManagedTX{
+		ID:              fmt.Sprintf("ns1:%s", fftypes.NewUUID()),
+		Status:          status,
+		FirstSubmit:     &submitted,
+		LastSubmit:      &submitted,
+		TransactionHash: fftypes.NewRandB32().String(),
+		PolicyInfo:      policyInfo,
+		TransactionHeaders: ffcapi.TransactionHeaders{
+			From:  "0xaaaaa",
+			Nonce: fftypes.NewFFBigInt(1000),
+		},
+	}
+	mp := sth.toolkit.TXPersistence.(*persistencemocks.Persistence)
+	mp.On("GetTransactionByID", sth.ctx, tx.ID).Return(tx, nil).Once()
+
+	req := &policyEngineAPIRequest{
+		requestType: ActionUpdate,
+		txID:        tx.ID,
+		txUpdates: apitypes.TXUpdatesExternal{
+			Nonce: fftypes.NewFFBigInt(1001),
+		},
+		response: make(chan policyEngineAPIResponse, 1),
+	}
+	sth.policyEngineAPIRequests = append(sth.policyEngineAPIRequests, req)
+	return sth, tx, req
+}
+
+func TestUpdateTransactionNotInflightPendingResubmits(t *testing.T) {
+	sth, tx, req := newTestUpdateNotInflight(t, apitypes.TxStatusPending, nil)
+	mp := sth.toolkit.TXPersistence.(*persistencemocks.Persistence)
+	mp.On("AddSubStatusAction", mock.Anything, tx.ID, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mp.On("UpdateTransaction", mock.Anything, tx.ID, mock.MatchedBy(func(updates *apitypes.TXUpdates) bool {
+		return updates.Nonce.Equals(fftypes.NewFFBigInt(1001)) && updates.PolicyInfo != nil
+	})).Return(nil).Once()
+	mfc := sth.toolkit.Connector.(*ffcapimocks.API)
+	mfc.On("TransactionSend", mock.Anything, mock.MatchedBy(func(req *ffcapi.TransactionSendRequest) bool {
+		return req.Nonce.Equals(fftypes.NewFFBigInt(1001))
+	})).Return(&ffcapi.TransactionSendResponse{
+		TransactionHash: fftypes.NewRandB32().String(),
+	}, ffcapi.ErrorReason(""), nil).Once()
+
+	sth.processPolicyAPIRequests(sth.ctx)
+
+	res := <-req.response
+	assert.NoError(t, res.err)
+	assert.Equal(t, http.StatusOK, res.status)
+	assert.Empty(t, sth.inflight)
+
+	mp.AssertExpectations(t)
+	mfc.AssertExpectations(t)
+}
+
+func TestUpdateTransactionNotInflightUsesStoredPolicyInfo(t *testing.T) {
+	// The last warning was recent, so it is not yet due to be resubmitted
+	sth, tx, req := newTestUpdateNotInflight(t, apitypes.TxStatusPending,
+		fftypes.JSONAnyPtr(fmt.Sprintf(`{"lastWarnTime":"%s"}`, fftypes.Now())))
+	mp := sth.toolkit.TXPersistence.(*persistencemocks.Persistence)
+	mp.On("AddSubStatusAction", mock.Anything, tx.ID, mock.Anything, apitypes.TxActionExternalUpdate, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	mp.On("UpdateTransaction", mock.Anything, tx.ID, mock.Anything).Return(nil).Once()
+
+	sth.processPolicyAPIRequests(sth.ctx)
+
+	res := <-req.response
+	assert.NoError(t, res.err)
+
+	mp.AssertExpectations(t)
+	sth.toolkit.Connector.(*ffcapimocks.API).AssertNotCalled(t, "TransactionSend", mock.Anything, mock.Anything)
+}
+
+func TestUpdateTransactionSuspendedDoesNotSubmit(t *testing.T) {
+	sth, tx, req := newTestUpdateNotInflight(t, apitypes.TxStatusSuspended, nil)
+	mp := sth.toolkit.TXPersistence.(*persistencemocks.Persistence)
+	mp.On("AddSubStatusAction", mock.Anything, tx.ID, mock.Anything, apitypes.TxActionExternalUpdate, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	mp.On("UpdateTransaction", mock.Anything, tx.ID, mock.MatchedBy(func(updates *apitypes.TXUpdates) bool {
+		return updates.Nonce.Equals(fftypes.NewFFBigInt(1001)) && updates.Status == nil
+	})).Return(nil).Once()
+
+	sth.processPolicyAPIRequests(sth.ctx)
+
+	res := <-req.response
+	assert.NoError(t, res.err)
+	assert.Equal(t, http.StatusOK, res.status)
+	assert.Equal(t, apitypes.TxStatusSuspended, res.tx.Status)
+
+	mp.AssertExpectations(t)
+	sth.toolkit.Connector.(*ffcapimocks.API).AssertNotCalled(t, "TransactionSend", mock.Anything, mock.Anything)
+}
+
+func TestUpdateTransactionCompletedRejected(t *testing.T) {
+	for _, status := range []apitypes.TxStatus{apitypes.TxStatusSucceeded, apitypes.TxStatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			sth, tx, req := newTestUpdateNotInflight(t, status, nil)
+
+			sth.processPolicyAPIRequests(sth.ctx)
+
+			res := <-req.response
+			assert.Regexp(t, "FF21099", res.err)
+			assert.True(t, tx.Nonce.Equals(fftypes.NewFFBigInt(1000)))
+
+			mp := sth.toolkit.TXPersistence.(*persistencemocks.Persistence)
+			mp.AssertExpectations(t)
+			mp.AssertNotCalled(t, "UpdateTransaction", mock.Anything, mock.Anything, mock.Anything)
+			sth.toolkit.Connector.(*ffcapimocks.API).AssertNotCalled(t, "TransactionSend", mock.Anything, mock.Anything)
+		})
+	}
+}
+
 func TestExecPolicySuspendInflightSync(t *testing.T) {
 	f, tk, _, conf := newTestTransactionHandlerFactory(t)
 	conf.Set(FixedGasPrice, `12345`)

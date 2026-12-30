@@ -232,7 +232,9 @@ func (sth *simpleTransactionHandler) processPolicyAPIRequests(ctx context.Contex
 			}
 			// This transaction was valid, but outside of our in-flight set - we still evaluate the policy engine in-line for it.
 			// This does NOT cause it to be added to the in-flight set
-			pending = &pendingState{mtx: mtx, subStatus: apitypes.TxSubStatusReceived}
+			var info simplePolicyInfo
+			_ = json.Unmarshal(mtx.PolicyInfo.Bytes(), &info)
+			pending = &pendingState{mtx: mtx, info: &info, subStatus: apitypes.TxSubStatusReceived}
 		}
 
 		switch request.requestType {
@@ -277,6 +279,10 @@ func (sth *simpleTransactionHandler) pendingToRunContext(baseCtx context.Context
 		if syncRequest.requestType == ActionUpdate {
 			if syncRequest.txUpdates.GasPrice != nil {
 				return nil, i18n.NewError(ctx, tmmsgs.MsgTxHandlerUnsupportedFieldForUpdate, "gasPrice")
+			}
+			if mtx.Status == apitypes.TxStatusSucceeded || mtx.Status == apitypes.TxStatusFailed {
+				// An update can cause a submission, which must not happen again for a completed transaction
+				return nil, i18n.NewError(ctx, tmmsgs.MsgTransactionCompletedCannotUpdate, mtx.ID, mtx.Status)
 			}
 			txUpdates, updated, valueChangeMap := mtx.ApplyExternalTxUpdates(syncRequest.txUpdates)
 			if updated {
@@ -369,6 +375,8 @@ func (sth *simpleTransactionHandler) execPolicy(baseCtx context.Context, pending
 			mtx.Status = apitypes.TxStatusPending
 			ctx.TXUpdates.Status = &mtx.Status
 		}
+	case ctx.SyncAction == ActionUpdate && mtx.Status == apitypes.TxStatusSuspended:
+		// Only persist the update. The transaction is submitted with the new values once it is resumed
 	default:
 		// We get woken for lots of reasons to go through the policy loop, but we only want
 		// to drive the policy engine at regular intervals.
